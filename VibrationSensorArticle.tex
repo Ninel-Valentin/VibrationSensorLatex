@@ -1,0 +1,312 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+
+\begin{document}
+
+\title{Real-Time Vibration Monitoring Using an ESP32-S3}
+
+\author{\IEEEauthorblockN{B\u{a}nic\u{a} Ninel-Valentin}
+\IEEEauthorblockA{\textit{Electronics and Computers Department} \\
+\textit{Transylvania University of Bra\c{s}ov, Romania} \\
+ninel.banica@student.unibv.ro}
+}
+
+\maketitle
+
+\begin{abstract}
+% Importance
+During development and testing, industrial and laboratory equipment require continuous vibration monitoring to identify abnormal operation before damage or failure occurs.
+% Gap
+However, conventional vibration-measurement equipment can be a costly resource, difficult to set up, maintain and deploy.
+% Objective
+This work presents a real-time vibration sensing system intended to acquire acceleration data and process it locally on a compact embedded platform.
+% Key findings
+The implementation acquires three-axis acceleration samples from an ICM-42607-P over I\textsuperscript{2}C, processes Hann-windowed FFT spectra on an ESP32-S3, and combines the axis spectra to report the dominant vibration frequency and peak amplitude to the serial console. Measurements below a configurable amplitude threshold are treated as insignificant. FreeRTOS tasks separate sensor sampling from spectral analysis at a nominal sampling rate of 1600~Hz.
+% Implications
+The proposed system provides a low-cost, flexible platform for remote equipment monitoring and for further investigation of vibration-analysis algorithms.
+\end{abstract}
+
+\begin{IEEEkeywords}
+vibration monitoring, accelerometer, ESP32-S3, ICM-42607-P, fast Fourier transform
+\end{IEEEkeywords}
+
+\section{Introduction}
+Vibration is a useful indicator of the operating condition of rotating and reciprocating machinery. Changes in vibration frequency or amplitude can accompany imbalance, looseness, misalignment, or other mechanical changes. Measuring acceleration and examining its frequency content therefore provides a practical way to observe machine behavior over time.
+
+An embedded measurement device can perform this analysis close to the sensor, without requiring a separate computer to process every acceleration sample. The principal design challenge is to acquire samples at a sufficiently regular rate while also completing the signal processing needed to extract useful information from them. A compact three-axis sensor also allows vibration to be observed along multiple directions.
+
+This work presents an ESP32-S3-based vibration-monitoring implementation using an ICM-42607-P accelerometer. Its software periodically acquires three-axis acceleration data, forms fixed-length sample windows, and applies an FFT-based dominant-frequency analysis. The resulting frequency and amplitude estimates are emitted as serial text. The paper describes the implemented sensing, acquisition, and processing path, including the sampling configuration and threshold used to distinguish significant vibration from the noise floor.
+\section{Related Work}
+Vibration monitoring commonly uses measurements in both the time and frequency domains. Time-domain quantities describe changes in a measured signal over time, while spectral analysis makes periodic components easier to identify when a signal contains multiple frequencies. The discrete Fourier transform is widely used to examine sampled signals; in practical finite records, windowing is important because truncating a signal can cause spectral leakage. The Hann window used in this implementation is one of the standard choices for reducing leakage in spectrum analysis \cite{harris1978}.
+
+In condition-monitoring applications, vibration measurements are interpreted in relation to the machine, its operating state, the sensor location, and the measurement procedure. A frequency estimate alone is not a diagnosis: its usefulness depends on repeatable acquisition and comparison with appropriate baseline or reference measurements \cite{randall2011}. This project therefore focuses on a clearly defined embedded acquisition and analysis path. It calculates a dominant spectral component from three accelerometer axes and reports its frequency and an approximate amplitude. It does not infer a specific mechanical fault or classify machine condition.
+
+Embedded implementations combine sensor communication, sample scheduling, buffering, and digital signal processing under the resource and timing constraints of a microcontroller. The ESP32-S3 I\textsuperscript{2}C master interface supports device registration and register-oriented data transactions, while the ESP-DSP library provides signal-processing functions for Espressif targets \cite{espidf_i2c,esp_dsp}. The present firmware uses these components for sensor access and FFT processing, with FreeRTOS tasks separating periodic acquisition from window analysis.
+
+\section{System Architecture}
+The system consists of an ESP32-S3 microcontroller connected to an ICM-42607-P inertial sensor. The implemented measurement path begins with accelerometer register reads over I\textsuperscript{2}C, followed by buffering and local frequency-domain analysis. The analysis task reports a dominant frequency and an approximate peak acceleration amplitude to the serial console.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+    block/.style={draw,rounded corners,align=center,text width=1.25cm,
+        minimum height=0.78cm,font=\footnotesize},
+    link/.style={-{Stealth[length=1.5mm]},thick},
+    node distance=0.2cm
+]
+\node[block] (sensor) {ICM-42607-P\\3-axis accel.};
+\node[block,right=of sensor] (sampler) {Sampling task\\I\textsuperscript{2}C read};
+\node[block,right=of sampler] (buffers) {Double buffer\\2048 samples};
+\node[block,right=of buffers] (analysis) {Analysis task\\FFT and peak};
+\node[block,right=of analysis] (output) {Serial\\console};
+\node[block,above=0.38cm of sampler] (timer) {625~\textmu s\\timer};
+\draw[link] (sensor) -- (sampler);
+\draw[link] (sampler) -- (buffers);
+\draw[link] (buffers) -- (analysis);
+\draw[link] (analysis) -- (output);
+\draw[link] (timer) -- node[right,font=\scriptsize]{notify} (sampler);
+\end{tikzpicture}
+\caption{Implemented acquisition and reporting path. The timer wakes the sampling task; it does not perform I\textsuperscript{2}C transfers.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Hardware and Sensor Configuration}
+The sensor is connected to I\textsuperscript{2}C controller 0 for 400~kHz operation. During initialization, the driver reads the sensor's \texttt{WHO\_AM\_I} register and checks for the expected value. It then issues a soft reset and waits for the sensor to restart. The accelerometer is configured for an $\pm 8g$ full-scale range and a 1600~Hz output data rate, and is operated in low-noise mode. The gyroscope is disabled because the current analysis uses acceleration only. After enabling the accelerometer, the application waits 50~ms before starting the measurement tasks.
+
+The raw acceleration values are read as six consecutive bytes beginning at the X-axis data register. Each pair of bytes is combined in big-endian order and interpreted as a signed 16-bit integer. With the selected $\pm 8g$ range, the conversion factor used by the analysis is 4096 least-significant bits per $g$.
+
+The sensor is sampled along the three orthogonal axes, but only the accelerometer is enabled in the application. This choice keeps the current processing path focused on translational acceleration and avoids acquiring unused gyroscope values. The I\textsuperscript{2}C transaction reads all three axis values in one burst, so the resulting vector is associated with a single register-read operation rather than three separate axis transactions.
+
+\subsection{Sampling and Task Organization}
+A periodic high-resolution timer is configured with an interval of 625~\textmu s,
+corresponding to a nominal sampling rate of
+\begin{equation}
+f_s = \frac{1}{625 \times 10^{-6}\ \mathrm{s}} = 1600\ \mathrm{Hz}.
+\end{equation}
+The timer callback notifies the sampling task; it does not perform I\textsuperscript{2}C
+transactions itself. On notification, the sampling task reads one set of
+three-axis acceleration values and stores them in a buffer.
+
+The application uses two sample buffers, each containing 2048 samples for
+each of the three axes. Once a buffer is full, the sampling task notifies the
+analysis task with the completed buffer index and switches to the other buffer.
+The analysis task processes the completed window independently of the sensor
+read operation. The sampling and analysis tasks are pinned to separate ESP32-S3
+cores, with the sampling task assigned a higher priority than the analysis
+task.
+
+The timer callback has a deliberately small responsibility: it gives a task
+notification to wake the sampler. I\textsuperscript{2}C transfers and memory
+updates are performed in task context rather than inside the timer callback.
+This keeps potentially blocking peripheral operations out of the timer
+callback. Buffer notifications carry the index of the completed buffer, while
+the other buffer is selected for subsequent samples. The configured window
+size therefore sets both the analysis record length and the nominal interval
+between successive reports.
+
+\section{Signal Processing}
+Each analysis window contains $N=2048$ samples per axis. At the nominal
+sampling rate of 1600~Hz, the window duration and FFT-bin spacing are
+\begin{equation}
+T_w = \frac{N}{f_s} = 1.28\ \mathrm{s},
+\qquad
+\Delta f = \frac{f_s}{N} = 0.78125\ \mathrm{Hz}.
+\end{equation}
+Before transforming an axis, the implementation subtracts its mean to remove
+the constant component and multiplies the samples by a Hann window. For axis
+$q \in \{x,y,z\}$, the windowed signal is
+\begin{equation}
+u_q[n] = \bigl(s_q[n]-\bar{s}_q\bigr)w[n],
+\quad 0 \leq n < N,
+\end{equation}
+where $s_q[n]$ is the raw sample, $\bar{s}_q$ is the mean of that axis within
+the window, and $w[n]$ is the Hann-window coefficient.
+
+The firmware computes a real-input FFT for each axis using the ESP-DSP
+library. At each positive-frequency bin $k$, it adds the squared magnitudes of
+the three axis spectra:
+\begin{equation}
+P[k] = |X[k]|^2 + |Y[k]|^2 + |Z[k]|^2.
+\end{equation}
+This sum combines vibration energy across the measured directions. The search
+for the strongest bin excludes the zero-frequency component and bins below
+5~Hz. To refine the frequency estimate beyond the discrete FFT-bin spacing,
+the implementation uses parabolic interpolation of the magnitudes at the
+strongest bin and its two neighbors. If the strongest bin is $k$, the
+interpolated offset is
+\begin{equation}
+\delta =
+\frac{1}{2}
+\frac{m[k-1]-m[k+1]}
+     {m[k-1]-2m[k]+m[k+1]},
+\end{equation}
+where $m[k]=\sqrt{P[k]}$. The dominant frequency estimate is then
+\begin{equation}
+\hat{f} = (k+\delta)\frac{f_s}{N}.
+\end{equation}
+
+The amplitude estimate uses the magnitude at the strongest bin. The Hann
+window has a sum of $N/2$, so the estimated peak acceleration is
+\begin{equation}
+\hat{A}_g =
+\frac{4\sqrt{P[k]}}{N \cdot 4096}
+\quad g.
+\end{equation}
+The firmware reports a significant vibration when $\hat{A}_g$ is at least
+0.02~$g$. For such a window, it prints the estimated frequency in hertz and
+the amplitude in $g$ to one and three decimal places, respectively. If the
+threshold is not met, it prints ``No significant vibration''.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+    block/.style={draw,rounded corners,align=center,text width=0.95cm,
+        minimum height=0.68cm,font=\scriptsize},
+    link/.style={-{Stealth[length=1.5mm]},thick},
+    node distance=0.12cm
+]
+\node[block] (samples) {2048 samples per axis};
+\node[block,right=of samples] (condition) {Subtract mean; apply Hann window};
+\node[block,right=of condition] (transform) {FFT each axis; sum power};
+\node[block,right=of transform] (peak) {Strongest bin above 5~Hz};
+\node[block,right=of peak] (estimate) {Freq. interp.;\\amp. estimate};
+\node[block,right=of estimate] (threshold) {Peak amp.\\$\geq 0.02$~$g$?};
+\node[draw,rounded corners,align=center,text width=2.8cm,minimum height=0.48cm,
+    font=\scriptsize,below=0.28cm of threshold] (output) {Serial output: estimate or no significant vibration};
+\draw[link] (samples) -- (condition);
+\draw[link] (condition) -- (transform);
+\draw[link] (transform) -- (peak);
+\draw[link] (peak) -- (estimate);
+\draw[link] (estimate) -- (threshold);
+\draw[link] (threshold) -- (output);
+\end{tikzpicture}
+\caption{Per-window signal-processing and reporting sequence.}
+\label{fig:processing}
+\end{figure}
+
+\subsection{Interpretation and Design Constraints}
+The 1600~Hz nominal sampling rate corresponds to a theoretical Nyquist
+frequency of 800~Hz. The current implementation searches only positive FFT
+bins for which both neighboring magnitudes are available for interpolation;
+it also excludes bins below 5~Hz. Thus, the frequency estimate is a
+single strongest-component estimate within the implemented search range,
+not a complete list of spectral peaks. A signal containing several
+simultaneous vibration components is represented by whichever searched
+component has the greatest combined three-axis power.
+
+The finite 2048-sample window establishes a trade-off between update interval
+and frequency-bin spacing. A longer record would provide more closely spaced
+FFT bins, but would also increase the time represented by each analysis
+window. The Hann window reduces leakage from components that do not complete
+an integer number of cycles in a finite record, while mean subtraction
+reduces the direct-current component before transformation. These operations
+support peak detection, but do not by themselves calibrate the sensor,
+compensate for mounting response, or establish a machine-specific alarm
+criterion.
+
+The amplitude threshold is a fixed software parameter, rather than a value
+adapted to a measured background-noise level. Consequently, the printed
+classification indicates whether the computed estimate crosses that setting;
+it should not be interpreted as a validated fault boundary. Likewise, the
+timer period and the sensor output data rate are both configured for 1600~Hz,
+but actual sample timing and sustained processing behavior require
+experimental verification under the final hardware and firmware conditions.
+
+\section{Firmware Implementation}
+The firmware is organized into a sensor driver, an I\textsuperscript{2}C
+master driver, a vibration-analysis module, and the application entry point.
+The I\textsuperscript{2}C driver creates the bus and registers the sensor as a
+7-bit-addressed device. The sensor driver provides register and burst-read
+operations, checks the device identity, configures the accelerometer, and
+converts the six acceleration data bytes into signed axis readings.
+
+The application initializes the I\textsuperscript{2}C device and accelerometer
+before initializing the FFT resources. It then creates the analysis and
+sampling tasks and starts the periodic timer. The vibration-analysis module
+initializes the ESP-DSP FFT tables and the Hann window once; subsequent windows
+reuse these resources. This separation keeps register-level device operations,
+sample scheduling, and frequency analysis in distinct software components.
+
+\subsection{Data Flow and Output}
+At startup, the application creates the I\textsuperscript{2}C bus, registers
+the sensor at its configured address, verifies its identity, and applies the
+accelerometer settings. It then prepares the FFT implementation and launches
+the analysis and sampling tasks. Each timer notification initiates one
+accelerometer read; the sampler copies the three signed values into the
+current window. When that window reaches 2048 samples, its index is sent to
+the analysis task.
+
+For each completed window, the analysis routine clears the accumulated power
+array, transforms the X, Y, and Z records in turn, searches for the strongest
+bin above the minimum frequency, and calculates the interpolated frequency
+and amplitude. The application writes one human-readable status line to the
+serial console. This output is the implemented reporting interface: the
+firmware does not currently send measurements over a network or provide a
+remote visualization interface.
+
+\subsection{Software Components}
+The I\textsuperscript{2}C master module configures the bus pins, clock source,
+glitch filter, and transfer speed, then adds a device handle for the sensor.
+The sensor module wraps single-register writes, register reads, and burst
+reads. Device initialization is rejected if the identity register cannot be
+read or does not contain the expected value. Configuration and acquisition
+functions return ESP-IDF error codes, and the application checks critical
+initialization results before creating the measurement tasks.
+
+The vibration module owns the FFT workspace, the Hann-window coefficients,
+and the accumulated power spectrum. It converts raw signed samples to
+floating-point values, removes each axis mean, applies the window, and invokes
+the ESP-DSP FFT routines. The configured FFT size is a power of two, matching
+the transform initialization in the module. Keeping these arrays in static
+storage also avoids allocating the large processing buffers separately for
+each analysis call.
+
+\section{Results}
+\textit{To be completed by the author.}
+
+\section{Conclusions}
+\textit{To be completed by the author.}
+
+\bibliographystyle{IEEEtran}
+\bibliography{biblio}
+
+\end{document}
+
+% Author checklist for completing the paper after the project is finished:
+% 1. Results and experimental validation:
+%    - Describe the physical test setup, sensor mounting, vibration source, and
+%      operating conditions for each measurement.
+%    - Record the actual sampling rate and confirm that the timer-driven reads
+%      keep pace with the configured sensor output data rate.
+%    - Explain any calibration procedure and the reference instrument or
+%      independently known vibration frequencies used for comparison.
+%    - Report measured dominant frequencies and amplitudes, including
+%      absolute or relative error, repeatability, and the behavior near the
+%      0.02 g threshold.
+%    - Include plots or tables of representative time-domain signals and
+%      frequency spectra, with axes, units, window lengths, and test conditions.
+%    - Measure and report end-to-end update latency and relevant resource use
+%      (e.g., processor load and memory) if these are part of the evaluation.
+%    - Discuss noise, missed samples, interference, and other observed
+%      limitations; distinguish measured findings from expected behavior.
+% 2. Discussion (add this chapter if required by the target publication):
+%    - Interpret the results against the system objectives and explain the
+%      effects of the 2048-sample window, frequency resolution, and threshold.
+%    - Compare measured performance with relevant prior work or requirements,
+%      supported by appropriate citations.
+% 3. Conclusions:
+%    - Summarize only outcomes supported by the completed measurements.
+%    - State the principal limitations and specific next steps, such as
+%      calibration, longer-duration testing, or additional signal processing.
+% 4. References and final paper checks:
+%    - Replace the unrelated sample entries in biblio.bib with sources actually
+%      cited, such as the sensor datasheet, ESP-IDF/ESP-DSP documentation, and
+%      relevant vibration-analysis literature.
+%    - Add in-text citations for sourced technical claims and verify all
+%      numerical specifications against the cited sources and test records.
+%    - If wireless data transmission or remote monitoring is added to the
+%      implementation, describe and evaluate that functionality separately;
+%      do not claim it based solely on the current serial-console output.
